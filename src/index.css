@@ -1,0 +1,164 @@
+/* ============================================================
+ * 节奏按摩引导器 v2 —— 梦幻粉浅色主题（Tailwind CSS v4）
+ * 所有设计 token 通过 @theme 暴露为 Tailwind 变量，
+ * 可直接使用 bg-accent / rounded-lg / shadow-soft 等原生类。
+ * ============================================================ */
+
+@import "tailwindcss";
+
+/* ---------- 设计 token ---------- */
+@theme {
+  /* 背景层次 */
+  --color-bg: #fff5f7; /* 主背景：粉白 */
+  --color-card: #ffffff; /* 卡片 */
+  --color-hover: #fff0f3; /* 悬浮 */
+
+  /* 强调色：粉紫渐变 */
+  --color-accent: #ff8fab; /* 主色 */
+  --color-accent-2: #c77dff; /* 副色 */
+
+  /* 辅助色 */
+  --color-success: #7dddb8; /* 薄荷绿：成功/收尾 */
+  --color-info: #a8d8ea; /* 淡蓝：信息 */
+  --color-warning: #ffd89e; /* 暖黄：高潮 */
+
+  /* 文字 */
+  --color-text: #3d2c4e; /* 主文 */
+  --color-text-muted: #8b7b8e; /* 副文 */
+  --color-text-placeholder: #c4b5c9; /* 占位 */
+
+  /* 边框 */
+  --color-border: rgba(255, 143, 171, 0.18);
+
+  /* 圆角：sm 12 / 默认 16 / lg 20 / xl 24 / full 9999 */
+  --radius: 16px;
+  --radius-sm: 12px;
+  --radius-lg: 20px;
+  --radius-xl: 24px;
+  --radius-full: 9999px;
+
+  /* 阴影：柔和粉调 */
+  --shadow-soft: 0 8px 32px rgba(255, 143, 171, 0.15);
+
+  /* 动效曲线 */
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* 时长 */
+  --duration-fast: 150ms;
+  --duration-default: 300ms;
+  --duration-slow: 500ms;
+
+  /* 字体 */
+  --font-sans: -apple-system, "SF Pro Display", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+
+  /* 安全区 */
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* ---------- 全局 reset ---------- */
+@layer base {
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html,
+  body {
+    overflow: hidden;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-bg);
+    color: var(--color-text);
+    -webkit-tap-highlight-color: transparent;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  /* 按钮默认触控目标 ≥44px（可被组件尺寸覆盖） */
+  button {
+    min-height: 44px;
+  }
+}
+
+/* ---------- 组件层工具类 ---------- */
+@layer components {
+  /* 触控规范基线 */
+  .touch-target {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* 滑块：原生 input[type=range] 自定义样式，触控区 ≥44px */
+  .ui-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 44px;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .ui-slider::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: linear-gradient(
+      to right,
+      var(--color-accent),
+      var(--color-accent-2)
+    );
+  }
+
+  .ui-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 22px;
+    height: 22px;
+    margin-top: -8px;
+    border-radius: 9999px;
+    background: #ffffff;
+    border: 2px solid var(--color-accent);
+    box-shadow: var(--shadow-soft);
+  }
+
+  .ui-slider::-moz-range-track {
+    height: 6px;
+    border-radius: 9999px;
+    background: linear-gradient(
+      to right,
+      var(--color-accent),
+      var(--color-accent-2)
+    );
+  }
+
+  .ui-slider::-moz-range-thumb {
+    width: 22px;
+    height: 22px;
+    border: 2px solid var(--color-accent);
+    border-radius: 9999px;
+    background: #ffffff;
+    box-shadow: var(--shadow-soft);
+  }
+}
+
+/* ---------- 尊重无障碍：减弱动效 ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
