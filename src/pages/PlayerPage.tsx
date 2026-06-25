@@ -1,8 +1,16 @@
 // ============================================================
-// PlayerPage —— 播放器页（梦幻粉浅色主题）
-// 保留 v1 Player.tsx 全部功能，重写为 Tailwind v4 + shadcn 风格
-// 修复 v1 问题：按钮触控 ≥44×44、进度条支持触摸拖拽、
-// PHASE_LABELS 统一从 @/lib/constants 引入、内联样式改 Tailwind
+// PlayerPage —— 播放器页(梦幻粉浅色主题 · iOS 息屏可靠播放)
+//
+// 双模式:
+// - 预渲染模式(≤30min):OfflineAudioContext 渲染整条 timeline
+//   → WAV → <audio> 元素。iOS 息屏 100% 可靠,配合 MediaSession
+//   锁屏控制。需用户手势触发 play()。
+// - 实时模式(>30min):回退 PlaybackEngine + AudioContext 调度
+//   (息屏可能被系统中断,仅作超长时长的兜底)。
+//
+// 已移除:主观高潮/余韵功能(与预渲染方案冲突,12h 不可渲染)。
+// 保留:兴奋打点(独立 AudioContext,前台交互)、左滑手势、
+// 空格暂停、进度条触摸 seek、阶段色块、节拍脉冲。
 // ============================================================
 import {
   useCallback,
@@ -13,57 +21,37 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
-  Pause,
-  Play,
-  Square,
-  Zap,
-  Flame,
-  Sparkles,
-  ChevronLeft,
-  ChevronRight,
-  MoveHorizontal,
+  Pause, Play, Square, Zap, ChevronLeft, MoveHorizontal, Loader2,
 } from 'lucide-react';
 import { Button } from '@/ui/button';
 import { useAppStore } from '@/state/store';
 import { PlaybackEngine, type EngineDisplayState } from '@/core/engine/PlaybackEngine';
+import { AudioElementPlayer } from '@/core/engine/AudioElementPlayer';
 import { computePhaseSegments, type PhaseSegment } from '@/core/scheduler/segments';
 import { PHASE_LABELS, PHASE_COLORS, formatMs } from '@/lib/constants';
 import { saveProgress, clearProgress } from '@/storage/progress';
 import { audioEngine } from '@/core/audio/engine';
 import { useWakeLock } from '@/core/hooks/useWakeLock';
 import { dbGet } from '@/storage/db';
-import type { ExcitementPoint } from '@/core/types';
+import type { ExcitementPoint, TimelineItem } from '@/core/types';
 
-// ---- 触感反馈（桌面端静默降级） ----
+// 预渲染上限:iOS 内存安全(30min × 44100 × 2ch × 2B ≈ 317MB)
+const PRERENDER_LIMIT_MS = 30 * 60 * 1000;
+const ONBOARDING_KEY = 'rhythm_player_onboarded_v5'; // v5:行为变更(移除右滑)
+const SNAP_DB_KEY = 'snap-custom';
+
+// ---- 触感反馈(桌面端静默降级) ----
 function triggerHaptic(pattern: number | number[]): void {
   if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-    try {
-      navigator.vibrate(pattern);
-    } catch {
-      // 忽略
-    }
+    try { navigator.vibrate(pattern); } catch { /* 忽略 */ }
   }
 }
-
-// ---- Onboarding 首次引导 ----
-const ONBOARDING_KEY = 'rhythm_player_onboarded_v4';
 function hasCompletedOnboarding(): boolean {
-  try {
-    return localStorage.getItem(ONBOARDING_KEY) === '1';
-  } catch {
-    return false;
-  }
+  try { return localStorage.getItem(ONBOARDING_KEY) === '1'; } catch { return false; }
 }
 function markOnboardingComplete(): void {
-  try {
-    localStorage.setItem(ONBOARDING_KEY, '1');
-  } catch {
-    // 忽略
-  }
+  try { localStorage.setItem(ONBOARDING_KEY, '1'); } catch { /* 忽略 */ }
 }
-
-// ---- 自定义 snap 音源在 IDB 中的 key（与 store 内部一致） ----
-const SNAP_DB_KEY = 'snap-custom';
 
 // ============================================================
 // ProgressBar —— 阶段色块 + 播放头 + 触摸拖拽 seek
@@ -90,42 +78,27 @@ function ProgressBar({ segments, elapsedMs, totalMs, onSeek }: ProgressBarProps)
     [totalMs, onSeek],
   );
 
-  const handlePointerDown = useCallback(
-    (e: ReactPointerEvent) => {
-      draggingRef.current = true;
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // 忽略
-      }
-      seekFromClientX(e.clientX);
-    },
-    [seekFromClientX],
-  );
+  const handlePointerDown = useCallback((e: ReactPointerEvent) => {
+    draggingRef.current = true;
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+    seekFromClientX(e.clientX);
+  }, [seekFromClientX]);
 
-  const handlePointerMove = useCallback(
-    (e: ReactPointerEvent) => {
-      if (!draggingRef.current) return;
-      seekFromClientX(e.clientX);
-    },
-    [seekFromClientX],
-  );
+  const handlePointerMove = useCallback((e: ReactPointerEvent) => {
+    if (!draggingRef.current) return;
+    seekFromClientX(e.clientX);
+  }, [seekFromClientX]);
 
   const handlePointerUp = useCallback((e: ReactPointerEvent) => {
     if (!draggingRef.current) return;
     draggingRef.current = false;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // 忽略
-    }
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* 忽略 */ }
   }, []);
 
   const progress = totalMs > 0 ? Math.max(0, Math.min(1, elapsedMs / totalMs)) : 0;
 
   return (
     <div className="w-full select-none">
-      {/* 触控层高 44px，便于手指拖拽；视觉轨道居中 */}
       <div
         ref={trackRef}
         className="relative flex h-11 w-full cursor-pointer touch-none items-center"
@@ -135,7 +108,6 @@ function ProgressBar({ segments, elapsedMs, totalMs, onSeek }: ProgressBarProps)
         onPointerCancel={handlePointerUp}
       >
         <div className="relative h-3 w-full overflow-hidden rounded-full bg-hover">
-          {/* 阶段色块（梦幻粉，颜色取自 @/lib/constants 单一数据源） */}
           {segments.map((seg, i) => {
             const left = totalMs > 0 ? (seg.startMs / totalMs) * 100 : 0;
             const width = totalMs > 0 ? ((seg.endMs - seg.startMs) / totalMs) * 100 : 0;
@@ -149,13 +121,11 @@ function ProgressBar({ segments, elapsedMs, totalMs, onSeek }: ProgressBarProps)
             );
           })}
         </div>
-        {/* 播放头 */}
         <div
           className="pointer-events-none absolute top-1/2 h-5 w-5 rounded-full border-2 border-accent bg-white shadow-soft"
           style={{ left: `${progress * 100}%`, transform: 'translate(-50%, -50%)' }}
         />
       </div>
-      {/* 时间标签 */}
       <div className="mt-1 flex justify-between text-xs text-text-muted">
         <span>{formatMs(elapsedMs)}</span>
         <span>{formatMs(totalMs)}</span>
@@ -170,18 +140,17 @@ function ProgressBar({ segments, elapsedMs, totalMs, onSeek }: ProgressBarProps)
 interface TimerProps {
   remainingMs: number;
   totalMs: number;
-  beatPulse: number; // 0..1
+  beatPulse: number;
 }
 
 function Timer({ remainingMs, totalMs, beatPulse }: TimerProps) {
   const size = 192;
   const stroke = 10;
-  const r = (size - stroke) / 2; // 91
+  const r = (size - stroke) / 2;
   const circ = 2 * Math.PI * r;
   const frac = totalMs > 0 ? Math.max(0, Math.min(1, remainingMs / totalMs)) : 0;
   const dashOffset = circ * (1 - frac);
-  const pulse = Math.max(0, Math.min(1, beatPulse));
-  const scale = 1 + pulse * 0.08;
+  const scale = 1 + Math.max(0, Math.min(1, beatPulse)) * 0.08;
 
   return (
     <div
@@ -195,19 +164,11 @@ function Timer({ remainingMs, totalMs, beatPulse }: TimerProps) {
             <stop offset="100%" stopColor="#c77dff" />
           </linearGradient>
         </defs>
-        {/* 背景环 */}
         <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="#fff0f3" strokeWidth={stroke} />
-        {/* 进度环（粉紫渐变描边） */}
         <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={r}
-          fill="none"
-          stroke="url(#timer-grad)"
-          strokeWidth={stroke}
-          strokeLinecap="round"
-          strokeDasharray={circ}
-          strokeDashoffset={dashOffset}
+          cx={size / 2} cy={size / 2} r={r} fill="none"
+          stroke="url(#timer-grad)" strokeWidth={stroke} strokeLinecap="round"
+          strokeDasharray={circ} strokeDashoffset={dashOffset}
         />
       </svg>
       <div className="absolute flex flex-col items-center">
@@ -222,14 +183,14 @@ function Timer({ remainingMs, totalMs, beatPulse }: TimerProps) {
 // PlayerPage —— 主组件
 // ============================================================
 export function PlayerPage() {
-  // ---- store（v2 精简版：缺少的字段用本地 state 补齐） ----
   const compiled = useAppStore((s) => s.compiled);
   const reset = useAppStore((s) => s.reset);
   const stop = useAppStore((s) => s.stop);
   const snapVolume = useAppStore((s) => s.snapVolume);
   const snapConfig = useAppStore((s) => s.snapConfig);
 
-  const engineRef = useRef<PlaybackEngine | null>(null);
+  // 引擎:预渲染用 AudioElementPlayer,超长回退 PlaybackEngine
+  const engineRef = useRef<PlaybackEngine | AudioElementPlayer | null>(null);
   const compiledRef = useRef(compiled);
   compiledRef.current = compiled;
   const snapConfigRef = useRef(snapConfig);
@@ -239,96 +200,127 @@ export function PlayerPage() {
 
   useWakeLock(true);
 
-  // ---- 显示状态（引擎单向推送） ----
-  const [ds, setDs] = useState<EngineDisplayState>({
-    actionName: '准备开始...',
-    actionRemainingMs: 0,
-    totalElapsedMs: 0,
-    phase: 'warmup',
-    isPaused: false,
-  });
+  // 模式判断(≤30min 预渲染,否则实时回退)
+  const totalMs = useMemo(() => {
+    if (!compiled) return 0;
+    let t = 0;
+    for (const item of compiled) {
+      if (item.type === 'end') break;
+      if (item.type === 'action' || item.type === 'rest') t += item.duration;
+    }
+    return t;
+  }, [compiled]);
+  const mode: 'prerender' | 'live' = totalMs <= PRERENDER_LIMIT_MS ? 'prerender' : 'live';
 
-  // ---- 节拍脉冲（rAF 衰减） ----
+  // 就绪状态:loading(渲染/初始化中)→ ready(待用户开始,仅预渲染)→ playing
+  const [readyState, setReadyState] = useState<'loading' | 'ready' | 'playing' | 'error'>('loading');
+
+  const [ds, setDs] = useState<EngineDisplayState>({
+    actionName: '准备开始...', actionRemainingMs: 0, totalElapsedMs: 0,
+    phase: 'warmup', isPaused: false,
+  });
   const [beatPulse, setBeatPulse] = useState(0);
   const beatRafRef = useRef<number>(0);
 
-  // ---- 手势滑块 SubjectiveSlider ----
+  // 手势滑块(仅左滑兴奋打点)
   const [offsetX, setOffsetX] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isExcited, setIsExcited] = useState(false);
-  const [gestureIndicator, setGestureIndicator] = useState<{
-    zone: 'left' | 'right';
-    icon: 'zap' | 'flame' | 'sparkles';
-    label: string;
-  } | null>(null);
+  const [gestureIndicator, setGestureIndicator] = useState<{ icon: 'zap'; label: string } | null>(null);
 
-  // ---- 高潮标记（v2 store 缺失，本地管理） ----
-  const [subjectiveClimaxTriggered, setSubjectiveClimax] = useState(false);
-
-  // ---- 兴奋打点（v2 store 缺 addExcitementPoint，本地管理用于计数显示） ----
   const [excitementPoints, setExcitementPoints] = useState<ExcitementPoint[]>([]);
-
-  // ---- 涟漪 / Onboarding ----
   const [ripples, setRipples] = useState<number[]>([]);
   const [showOnboarding, setShowOnboarding] = useState(false);
 
   const touchStartX = useRef(0);
   const exciteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // ---- 启动引擎 ----
+  // ---- 初始化引擎 ----
   useEffect(() => {
     const c = compiledRef.current;
-    if (!c || c.length === 0) {
-      reset();
-      return;
-    }
-    const engine = new PlaybackEngine();
-    engineRef.current = engine;
+    if (!c || c.length === 0) { reset(); return; }
 
-    engine.init().then(async () => {
-      // 注入响指配置
-      engine.setSnapConfig(snapConfigRef.current.counts);
+    let cancelled = false;
+    const beatDecay = (start: number) => (now: number) => {
+      const value = Math.max(0, 1 - (now - start) / 400);
+      setBeatPulse(value);
+      if (value > 0) beatRafRef.current = requestAnimationFrame(beatDecay(start));
+    };
 
-      // 自定义音源：从 IDB 读取并解码（对应 v1 loadSnapCustomBuffer）
+    (async () => {
+      // 读取自定义 snap 音源(两种模式都用)
+      let customSnap: ArrayBuffer | undefined;
       if (snapConfigRef.current.sourceMode === 'custom') {
         try {
           const rec = await dbGet<{ id: string; data: ArrayBuffer }>('snapAudio', SNAP_DB_KEY);
-          if (rec?.data) {
-            await engine.setSnapSourceFromArrayBuffer(rec.data);
-          }
-        } catch (e) {
-          console.warn('[PlayerPage] 自定义音源解码失败，使用默认', e);
-        }
+          if (rec?.data) customSnap = rec.data;
+        } catch { /* 忽略,用默认 */ }
       }
 
+      if (mode === 'prerender') {
+        // ---- 预渲染模式 ----
+        const player = new AudioElementPlayer();
+        engineRef.current = player;
+        player.setOnUpdate(setDs);
+        player.setOnFinished(() => { stop(); clearProgress(); });
+        player.setOnBeat(() => {
+          setBeatPulse(1);
+          beatRafRef.current = requestAnimationFrame(beatDecay(performance.now()));
+        });
+        player.setSnapVolume(snapVolumeRef.current / 100);
+        try {
+          await player.load({
+            timeline: c,
+            snapCounts: snapConfigRef.current.counts,
+            snapVolume: snapVolumeRef.current / 100,
+            customSnapArrayBuffer: customSnap,
+          });
+          if (cancelled) return;
+          setReadyState('ready');
+          // 首次进入显示新手引导(叠加在就绪覆盖层上)
+          if (!hasCompletedOnboarding()) setShowOnboarding(true);
+        } catch (e) {
+          console.error('[PlayerPage] 预渲染失败,回退实时模式', e);
+          // 渲染失败:销毁 player,回退 PlaybackEngine
+          player.destroy();
+          engineRef.current = null;
+          await initLiveEngine(c, customSnap, beatDecay, () => { if (!cancelled) setReadyState('playing'); });
+        }
+      } else {
+        // ---- 实时模式(超长时长回退) ----
+        await initLiveEngine(c, customSnap, beatDecay, () => { if (!cancelled) setReadyState('playing'); });
+      }
+
+      audioEngine.init().catch(() => {});
+    })();
+
+    async function initLiveEngine(
+      timeline: TimelineItem[],
+      customSnap: ArrayBuffer | undefined,
+      beatDecayFn: (start: number) => (now: number) => void,
+      onReady: () => void,
+    ) {
+      const engine = new PlaybackEngine();
+      engineRef.current = engine;
+      await engine.init();
+      engine.setSnapConfig(snapConfigRef.current.counts);
+      if (customSnap) {
+        try { await engine.setSnapSourceFromArrayBuffer(customSnap); } catch { /* 忽略 */ }
+      }
       engine.setSnapVolume(snapVolumeRef.current / 100);
       engine.setOnUpdate(setDs);
-      engine.setOnFinished(() => {
-        stop();
-        clearProgress();
-      });
+      engine.setOnFinished(() => { stop(); clearProgress(); });
       engine.setOnBeat(() => {
         setBeatPulse(1);
-        const start = performance.now();
-        const decay = (now: number) => {
-          const value = Math.max(0, 1 - (now - start) / 400);
-          setBeatPulse(value);
-          if (value > 0) beatRafRef.current = requestAnimationFrame(decay);
-        };
-        beatRafRef.current = requestAnimationFrame(decay);
+        beatRafRef.current = requestAnimationFrame(beatDecayFn(performance.now()));
       });
-
-      // 副音效引擎（兴奋打点风铃音；init 幂等，失败静默）
-      audioEngine.init().catch(() => {});
-
-      engine.start(c);
-    });
-
-    // 首次进入显示新手引导
-    if (!hasCompletedOnboarding()) setShowOnboarding(true);
+      engine.start(timeline);
+      onReady();
+    }
 
     return () => {
-      engine.destroy();
+      cancelled = true;
+      engineRef.current?.destroy();
       engineRef.current = null;
       cancelAnimationFrame(beatRafRef.current);
       if (exciteTimerRef.current) clearTimeout(exciteTimerRef.current);
@@ -336,61 +328,45 @@ export function PlayerPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ---- 监听外部音源切换事件（来自 Sidebar 等） ----
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const detail = (e as CustomEvent).detail as
-        | { kind: 'custom'; arrayBuffer: ArrayBuffer; filename: string }
-        | { kind: 'default' };
-      const engine = engineRef.current;
-      if (!engine) return;
-      if (detail.kind === 'custom') {
-        engine.setSnapSourceFromArrayBuffer(detail.arrayBuffer).catch((err) => {
-          console.warn('[PlayerPage] 自定义音源解码失败', err);
-        });
-      } else {
-        void engine.setSnapSource(null);
-      }
-    };
-    window.addEventListener('rhythm:snapSource', handler);
-    return () => window.removeEventListener('rhythm:snapSource', handler);
-  }, []);
-
-  // ---- 响指音量同步 ----
+  // ---- 响指音量同步(实时模式生效;预渲染模式已固化,此处调整体音量) ----
   useEffect(() => {
     engineRef.current?.setSnapVolume(snapVolume / 100);
   }, [snapVolume]);
 
-  // ---- 页面可见性：切后台暂停，切回恢复 ----
-  useEffect(() => {
-    const onVis = () => {
-      const e = engineRef.current;
-      if (!e) return;
-      if (document.hidden) e.pause();
-      else e.resume();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
-
-  // ---- 定期存进度（5 秒） ----
+  // ---- 定期存进度(5 秒,仅播放中) ----
   useEffect(() => {
     if (!compiled) return;
     const iv = setInterval(() => {
       const e = engineRef.current;
-      if (e?.isRunning && !e.isPaused) {
+      if (e && 'isRunning' in e && e.isRunning && !e.isPaused) {
         saveProgress(compiled, e.elapsed);
       }
     }, 5000);
     return () => clearInterval(iv);
   }, [compiled]);
 
+  // ---- 用户手势开始播放(预渲染模式必需) ----
+  const handleStart = useCallback(async () => {
+    const e = engineRef.current;
+    if (!e || mode !== 'prerender') return;
+    try {
+      await (e as AudioElementPlayer).play();
+      setReadyState('playing');
+    } catch {
+      // play() 被阻止:保持 ready 态,用户再次点击重试
+    }
+  }, [mode]);
+
   // ---- 核心操作 ----
   const togglePause = useCallback(() => {
     const e = engineRef.current;
     if (!e) return;
-    if (e.isPaused) e.resume();
-    else e.pause();
+    if (e instanceof AudioElementPlayer) {
+      e.togglePause();
+    } else {
+      if (e.isPaused) e.resume();
+      else e.pause();
+    }
     triggerHaptic([30, 50, 30]);
   }, []);
 
@@ -401,10 +377,8 @@ export function PlayerPage() {
   const handleStop = useCallback(() => {
     engineRef.current?.destroy();
     engineRef.current = null;
-    // 进入 FINISHED → 路由到 LandingPage 着陆页（而非 reset 回 IDLE 首页）
     stop();
     clearProgress();
-    setSubjectiveClimax(false);
   }, [stop]);
 
   // ---- 涟漪 ----
@@ -414,83 +388,57 @@ export function PlayerPage() {
     setTimeout(() => setRipples((prev) => prev.filter((r) => r !== id)), 800);
   }, []);
 
-  // ---- 记录兴奋点 ----
+  // ---- 记录兴奋点(独立 AudioContext,前台交互,不影响息屏) ----
   const recordExcitement = useCallback(() => {
     const e = engineRef.current;
     if (!e) return;
-    e.recordExcitement(ds.actionName);
-    const last = e.getLastExcitementPoint();
-    if (last) setExcitementPoints((prev) => [...prev, last]);
+    // 仅 PlaybackEngine 有 recordExcitement 方法;预渲染模式用本地记录 + 独立音效
+    if (e instanceof PlaybackEngine) {
+      e.recordExcitement(ds.actionName);
+      const last = e.getLastExcitementPoint();
+      if (last) setExcitementPoints((prev) => [...prev, last]);
+    } else {
+      setExcitementPoints((prev) => [...prev, {
+        elapsedMs: e.elapsed, actionName: ds.actionName,
+        phase: ds.phase, bpm: 60,
+      }]);
+    }
     addRipple();
     audioEngine.playChimeSound();
-  }, [ds.actionName, addRipple]);
+  }, [ds.actionName, ds.phase, addRipple]);
 
-  // ---- 触发高潮 / 余韵（右滑 / →） ----
-  const triggerRightGesture = useCallback(() => {
-    const e = engineRef.current;
-    if (!e) return;
-    if (ds.phase !== 'climax') {
-      e.triggerSubjectiveClimax('捏住并旋转');
-      setSubjectiveClimax(true);
-      triggerHaptic([50, 30, 50, 30, 100]);
-      setGestureIndicator({ zone: 'right', icon: 'flame', label: '冲刺' });
-    } else {
-      e.triggerReleaseAfterglow('提拉然后松手');
-      setSubjectiveClimax(false);
-      triggerHaptic([30, 50, 30]);
-      setGestureIndicator({ zone: 'right', icon: 'sparkles', label: '余韵' });
-    }
-  }, [ds.phase]);
-
-  // ---- 手势滑块拖拽 ----
+  // ---- 手势滑块拖拽(仅左滑触发兴奋打点) ----
   const handleSliderPointerDown = useCallback((e: ReactPointerEvent) => {
     e.stopPropagation();
     touchStartX.current = e.clientX;
     setIsDragging(true);
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // 忽略
-    }
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
   }, []);
 
-  const handleSliderPointerMove = useCallback(
-    (e: ReactPointerEvent) => {
-      if (!isDragging) return;
-      const diff = e.clientX - touchStartX.current;
-      setOffsetX(Math.max(-80, Math.min(80, diff)));
-    },
-    [isDragging],
-  );
+  const handleSliderPointerMove = useCallback((e: ReactPointerEvent) => {
+    if (!isDragging) return;
+    const diff = e.clientX - touchStartX.current;
+    setOffsetX(Math.max(-80, Math.min(80, diff)));
+  }, [isDragging]);
 
-  const handleSliderPointerUp = useCallback(
-    (e: ReactPointerEvent) => {
-      if (!isDragging) return;
-      setIsDragging(false);
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // 忽略
-      }
-      if (offsetX < -60) {
-        // 左滑 → 兴奋打点（全阶段可用）
-        recordExcitement();
-        setIsExcited(true);
-        triggerHaptic([20, 10, 20]);
-        setGestureIndicator({ zone: 'left', icon: 'zap', label: '兴奋打点' });
-        if (exciteTimerRef.current) clearTimeout(exciteTimerRef.current);
-        exciteTimerRef.current = setTimeout(() => setIsExcited(false), 800);
-      } else if (offsetX > 60 && ds.phase !== 'warmup') {
-        // 右滑 → 高潮 / 余韵（热身禁用）
-        triggerRightGesture();
-      }
-      setTimeout(() => setGestureIndicator(null), 800);
-      setOffsetX(0);
-    },
-    [isDragging, offsetX, ds.phase, recordExcitement, triggerRightGesture],
-  );
+  const handleSliderPointerUp = useCallback((e: ReactPointerEvent) => {
+    if (!isDragging) return;
+    setIsDragging(false);
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* 忽略 */ }
+    if (offsetX < -60) {
+      // 左滑 → 兴奋打点
+      recordExcitement();
+      setIsExcited(true);
+      triggerHaptic([20, 10, 20]);
+      setGestureIndicator({ icon: 'zap', label: '兴奋打点' });
+      if (exciteTimerRef.current) clearTimeout(exciteTimerRef.current);
+      exciteTimerRef.current = setTimeout(() => setIsExcited(false), 800);
+    }
+    setTimeout(() => setGestureIndicator(null), 800);
+    setOffsetX(0);
+  }, [isDragging, offsetX, recordExcitement]);
 
-  // ---- 键盘操作：空格暂停 / ← 兴奋 / → 冲刺余韵 ----
+  // ---- 键盘:空格暂停 / ← 兴奋打点 ----
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === ' ') {
@@ -500,39 +448,29 @@ export function PlayerPage() {
         recordExcitement();
         setIsExcited(true);
         triggerHaptic([20, 10, 20]);
-        setGestureIndicator({ zone: 'left', icon: 'zap', label: '兴奋打点' });
+        setGestureIndicator({ icon: 'zap', label: '兴奋打点' });
         if (exciteTimerRef.current) clearTimeout(exciteTimerRef.current);
         exciteTimerRef.current = setTimeout(() => setIsExcited(false), 800);
-        setTimeout(() => setGestureIndicator(null), 800);
-      } else if (e.key === 'ArrowRight' && ds.phase !== 'warmup') {
-        triggerRightGesture();
         setTimeout(() => setGestureIndicator(null), 800);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [ds.phase, recordExcitement, togglePause, triggerRightGesture]);
+  }, [recordExcitement, togglePause]);
 
-  // ---- Onboarding 单击关闭（避免遮罩拦截底部控制按钮） ----
-  const handleOnboardingTap = useCallback(() => {
+  // ---- Onboarding 关闭 → 开始播放(用户手势) ----
+  const handleOnboardingTap = useCallback(async () => {
     markOnboardingComplete();
     setShowOnboarding(false);
-  }, []);
+    await handleStart();
+  }, [handleStart]);
 
-  // ---- 阶段段 + 总时长 ----
   const segments = useMemo<PhaseSegment[]>(
     () => (compiled ? computePhaseSegments(compiled) : []),
     [compiled],
   );
-  const totalMs = useMemo(
-    () => (segments.length > 0 ? segments[segments.length - 1].endMs : 0),
-    [segments],
-  );
-
   const phaseLabel = PHASE_LABELS[ds.phase] ?? ds.phase;
-  const isClimax = subjectiveClimaxTriggered || ds.phase === 'climax';
 
-  // compiled 缺失兜底
   if (!compiled) {
     return (
       <div className="flex min-h-full w-full items-center justify-center bg-bg p-4">
@@ -543,17 +481,6 @@ export function PlayerPage() {
 
   return (
     <div className="relative min-h-full w-full overflow-hidden bg-bg" data-phase={ds.phase}>
-      {/* 高潮光晕背景 */}
-      <div
-        className={`pointer-events-none absolute inset-0 transition-opacity duration-500 ${
-          isClimax ? 'opacity-100' : 'opacity-0'
-        }`}
-        style={{
-          background:
-            'radial-gradient(circle at 50% 40%, rgba(255,143,171,0.28), transparent 60%)',
-        }}
-      />
-
       {/* 涟漪效果 */}
       {ripples.map((id) => (
         <div
@@ -566,17 +493,14 @@ export function PlayerPage() {
       {gestureIndicator && (
         <div className="pointer-events-none absolute left-1/2 top-24 z-20 -translate-x-1/2">
           <div className="flex items-center gap-2 rounded-full bg-white/90 px-5 py-2 shadow-soft backdrop-blur">
-            {gestureIndicator.icon === 'zap' && <Zap className="size-5 text-accent" />}
-            {gestureIndicator.icon === 'flame' && <Flame className="size-5 text-accent" />}
-            {gestureIndicator.icon === 'sparkles' && <Sparkles className="size-5 text-accent-2" />}
+            <Zap className="size-5 text-accent" />
             <span className="text-sm font-medium text-text">{gestureIndicator.label}</span>
           </div>
         </div>
       )}
 
-      {/* 主内容 */}
+      {/* 主内容(播放中显示) */}
       <div className="relative z-10 mx-auto flex min-h-full w-full max-w-2xl flex-col items-center justify-center gap-6 p-4">
-        {/* 阶段 + 动作名 */}
         <div className="text-center">
           <div className="mb-2 inline-flex items-center gap-1.5 rounded-full bg-accent/10 px-3 py-1 text-xs font-medium text-accent">
             <span
@@ -588,20 +512,17 @@ export function PlayerPage() {
           <h2 className="text-2xl font-semibold text-text">{ds.actionName}</h2>
         </div>
 
-        {/* 圆形倒计时 */}
         <Timer
           remainingMs={ds.actionRemainingMs}
           totalMs={ds.actionRemainingMs || 60000}
           beatPulse={beatPulse}
         />
 
-        {/* 兴奋打点计数 */}
         <div className="flex items-center gap-1 text-xs text-text-muted">
           <Zap className="size-3.5 text-accent" />
           兴奋打点 ×{excitementPoints.length}
         </div>
 
-        {/* 进度条（触摸拖拽 seek） */}
         <ProgressBar
           segments={segments}
           elapsedMs={ds.totalElapsedMs}
@@ -609,30 +530,20 @@ export function PlayerPage() {
           onSeek={handleSeek}
         />
 
-        {/* SubjectiveSlider —— 水平拖拽滑块（拖拽时区域随力度实时高亮） */}
+        {/* 手势滑块(仅左滑兴奋打点) */}
         <div className="w-full select-none">
           <div className="relative h-16 w-full touch-none rounded-full bg-hover p-1">
-            {/* 左侧渐变（兴奋区）：拖拽左滑时随力度从 0.4 增至 1.0，明确反馈接近触发 */}
+            {/* 左侧渐变(兴奋区):拖拽左滑时随力度增强 */}
             <div
               className="absolute bottom-1 left-1 top-1 w-1/2 rounded-l-full transition-opacity duration-75"
               style={{
                 background: 'linear-gradient(to right, var(--color-accent), transparent)',
                 opacity: isDragging && offsetX < 0
-                  ? 0.4 + Math.min(0.6, (-offsetX / 60) * 0.6)
-                  : 0.4,
+                  ? 0.4 + Math.min(0.6, (-offsetX / 60) * 0.6) : 0.4,
               }}
             />
-            {/* 右侧渐变（高潮 / 余韵区）：拖拽右滑时随力度增强 */}
-            <div
-              className="absolute bottom-1 right-1 top-1 w-1/2 rounded-r-full transition-opacity duration-75"
-              style={{
-                background: 'linear-gradient(to left, var(--color-accent-2), transparent)',
-                opacity: isDragging && offsetX > 0
-                  ? 0.4 + Math.min(0.6, (offsetX / 60) * 0.6)
-                  : 0.4,
-              }}
-            />
-            {/* 区域标签（接近阈值时放大高亮） */}
+            {/* 右侧静态提示区 */}
+            <div className="absolute bottom-1 right-1 top-1 w-1/2 rounded-r-full bg-accent-2/10" />
             <div
               className={`absolute left-3 top-1/2 flex -translate-y-1/2 items-center gap-1 text-xs font-medium transition-transform duration-75 ${
                 isDragging && offsetX < -40 ? 'scale-110 text-accent' : 'text-accent/70'
@@ -640,15 +551,9 @@ export function PlayerPage() {
             >
               <ChevronLeft className="size-3.5" /> 兴奋
             </div>
-            <div
-              className={`absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-1 text-xs font-medium transition-transform duration-75 ${
-                isDragging && offsetX > 40 ? 'scale-110 text-accent-2' : 'text-accent-2/70'
-              }`}
-            >
-              {ds.phase === 'warmup' ? '锁定' : ds.phase === 'climax' ? '余韵' : '冲刺'}
-              <ChevronRight className="size-3.5" />
+            <div className="absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-1 text-xs font-medium text-accent-2/70">
+              左滑触发
             </div>
-            {/* 手柄（≥44×44，pointer 拖拽） */}
             <div
               className={`absolute left-1/2 top-1/2 z-10 flex h-12 w-12 items-center justify-center rounded-full border-2 border-accent bg-white shadow-soft ${
                 isDragging ? '' : 'transition-transform duration-150 ease-out'
@@ -666,7 +571,7 @@ export function PlayerPage() {
           </div>
         </div>
 
-        {/* 暂停 / 停止按钮（均 ≥44×44） */}
+        {/* 暂停 / 停止按钮 */}
         <div className="flex w-full gap-3">
           <Button className="min-w-[120px] flex-1" onClick={togglePause}>
             {ds.isPaused ? <Play className="size-4" /> : <Pause className="size-4" />}
@@ -678,32 +583,50 @@ export function PlayerPage() {
         </div>
       </div>
 
-      {/* Onboarding 新手引导遮罩（单击关闭） */}
-      {showOnboarding && (
+      {/* 渲染中覆盖层(预渲染模式) */}
+      {readyState === 'loading' && mode === 'prerender' && (
+        <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-4 bg-bg/95 backdrop-blur">
+          <Loader2 className="size-10 animate-spin text-accent" />
+          <p className="text-sm font-medium text-text">正在准备音频...</p>
+          <p className="text-xs text-text-muted">预渲染编排,确保息屏可继续播放</p>
+        </div>
+      )}
+
+      {/* 就绪覆盖层(预渲染模式,等待用户手势开始) */}
+      {readyState === 'ready' && !showOnboarding && (
         <div
-          className="absolute inset-0 z-30 flex items-center justify-center bg-bg/95 p-6 backdrop-blur"
+          className="absolute inset-0 z-40 flex cursor-pointer items-center justify-center bg-bg/95 backdrop-blur"
+          onClick={handleStart}
+        >
+          <div className="flex flex-col items-center gap-4">
+            <div className="flex h-20 w-20 items-center justify-center rounded-full bg-accent shadow-soft">
+              <Play className="size-9 text-white" />
+            </div>
+            <p className="text-lg font-semibold text-text">点击开始播放</p>
+            <p className="text-xs text-text-muted">支持锁屏 / 息屏继续播放</p>
+          </div>
+        </div>
+      )}
+
+      {/* Onboarding 新手引导(首次,叠加在就绪态上,关闭即开始播放) */}
+      {showOnboarding && readyState === 'ready' && (
+        <div
+          className="absolute inset-0 z-50 flex items-center justify-center bg-bg/95 p-6 backdrop-blur"
           onClick={handleOnboardingTap}
         >
           <div className="w-full max-w-sm rounded-xl bg-card p-6 shadow-soft">
             <h2 className="mb-4 text-center text-xl font-semibold text-text">手势引导</h2>
-            <div className="mb-4 flex gap-3">
-              <div className="flex-1 rounded-lg bg-accent/10 p-4 text-center">
-                <ChevronLeft className="mx-auto mb-2 size-6 text-accent" />
-                <p className="text-sm font-medium text-text">滑块左滑</p>
-                <p className="text-xs text-text-muted">兴奋打点 ⚡</p>
-              </div>
-              <div className="flex-1 rounded-lg bg-accent-2/10 p-4 text-center">
-                <ChevronRight className="mx-auto mb-2 size-6 text-accent-2" />
-                <p className="text-sm font-medium text-text">滑块右滑</p>
-                <p className="text-xs text-text-muted">冲刺 / 余韵 🔥</p>
-              </div>
+            <div className="mb-4 rounded-lg bg-accent/10 p-4 text-center">
+              <ChevronLeft className="mx-auto mb-2 size-6 text-accent" />
+              <p className="text-sm font-medium text-text">滑块左滑</p>
+              <p className="text-xs text-text-muted">兴奋打点 ⚡</p>
             </div>
             <div className="mb-4 rounded-lg bg-hover p-4 text-center">
               <MoveHorizontal className="mx-auto mb-2 size-6 text-text-muted" />
-              <p className="text-sm font-medium text-text">空格 / ← / →</p>
+              <p className="text-sm font-medium text-text">空格 / ←</p>
               <p className="text-xs text-text-muted">键盘同样可用</p>
             </div>
-            <p className="text-center text-sm font-medium text-accent">点击任意位置关闭引导</p>
+            <p className="text-center text-sm font-medium text-accent">点击任意位置开始</p>
           </div>
         </div>
       )}

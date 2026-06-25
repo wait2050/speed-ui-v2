@@ -479,6 +479,7 @@ export class PlaybackEngine {
       this.scheduledSnaps.clear(); // 清已调度标记，resume 时重排
     }
     this.updateMediaSessionState();
+    this.updateMediaSessionPosition();
     this.emitUpdate();
   }
 
@@ -498,7 +499,24 @@ export class PlaybackEngine {
     this.scheduleLoop();
     this.timerId = setInterval(() => this.scheduleLoop(), SCHEDULE_INTERVAL_MS);
     this.updateMediaSessionState();
+    this.updateMediaSessionPosition();
     this.emitUpdate();
+  }
+
+  /**
+   * 切回前台时调用：若引擎仍在运行且非用户主动暂停，
+   * 尝试恢复被系统挂起的 AudioContext（iOS 息屏后必需，Android 切回也需）。
+   * 与 resume() 不同：不重置 startTime，仅 resume ctx + 重启调度循环。
+   */
+  resumeIfRunning(): void {
+    if (!this.ctx) return;
+    if (!this.isRunning || this.isPaused) return;
+    this.ctx.resume().catch(() => {});
+    // 调度循环可能因息屏被系统中断，重启（若已在运行则无副作用）
+    if (!this.timerId) {
+      this.scheduleLoop();
+      this.timerId = setInterval(() => this.scheduleLoop(), SCHEDULE_INTERVAL_MS);
+    }
   }
 
   seek(targetMs: number): void {
@@ -901,11 +919,28 @@ export class PlaybackEngine {
   private setupMediaSession(): void {
     if (!('mediaSession' in navigator)) return;
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: '节奏按摩引导器', artist: 'Rhythm Guide', album: 'Session',
+      title: '节奏按摩引导器',
+      artist: 'Rhythm Guide',
+      album: '节奏按摩',
+      artwork: [
+        { src: '/speed-ui-v2/favicon.svg', sizes: 'any', type: 'image/svg+xml' },
+      ],
     });
+    // 补全锁屏控制按钮（iOS 仅支持 play/pause，Android 全支持）
     navigator.mediaSession.setActionHandler('play', () => this.resume());
     navigator.mediaSession.setActionHandler('pause', () => this.pause());
+    navigator.mediaSession.setActionHandler('stop', () => this.stop());
+    navigator.mediaSession.setActionHandler('seekto', (d) => {
+      if (d.seekTime != null) this.seek(d.seekTime * 1000);
+    });
+    navigator.mediaSession.setActionHandler('seekbackward', () => {
+      this.seek(Math.max(0, this.elapsed - 10000));
+    });
+    navigator.mediaSession.setActionHandler('seekforward', () => {
+      this.seek(this.elapsed + 10000);
+    });
     navigator.mediaSession.playbackState = 'playing';
+    this.updateMediaSessionPosition();
   }
 
   /** 同步锁屏/通知中心播放状态图标 */
@@ -916,6 +951,29 @@ export class PlaybackEngine {
     } else {
       navigator.mediaSession.playbackState = this.isPaused ? 'paused' : 'playing';
     }
+  }
+
+  /** 同步锁屏进度条（position/duration/playbackRate） */
+  private updateMediaSessionPosition(): void {
+    if (!('mediaSession' in navigator) || !this.ctx) return;
+    const totalSec = this.getTotalDurationSec();
+    if (totalSec <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: totalSec,
+        position: Math.min(this.elapsed / 1000, totalSec),
+        playbackRate: 1,
+      });
+    } catch {
+      // duration 为 0 或 NaN 时浏览器会抛错，忽略
+    }
+  }
+
+  /** 从 timeline 末尾推算总时长（秒） */
+  private getTotalDurationSec(): number {
+    if (!this.timeline || this.timeline.length === 0) return 0;
+    const last = this.timeline[this.timeline.length - 1] as { end?: number };
+    return (last.end ?? 0) / 1000;
   }
 
   private teardownMediaSession(): void {
